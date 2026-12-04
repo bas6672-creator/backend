@@ -1,9 +1,9 @@
-
 import { NextResponse } from "next/server";
+import bcrypt from "bcryptjs";
 import db from "../../../lib/db";
 
 //==================================================
-// GET By ID
+// GET By ID (/src/app/api/users/[id]/route.js)
 //==================================================
 export async function GET(request, { params }) {
   try {
@@ -12,12 +12,11 @@ export async function GET(request, { params }) {
 
     if (!Number.isInteger(userId) || userId <= 0) {
       return NextResponse.json(
-        { success: false, message: "Invalid user ID" },
+        { success: false, message: "รหัส ID ไม่ถูกต้อง" },
         { status: 400 }
       );
     }
 
-    // ดึงข้อมูลผู้ใช้ โดยไม่ส่งรหัสผ่านกลับไป
     const [rows] = await db.query(
       `SELECT 
         id,
@@ -36,7 +35,7 @@ export async function GET(request, { params }) {
 
     if (rows.length === 0) {
       return NextResponse.json(
-        { success: false, message: "User not found" },
+        { success: false, message: "ไม่พบข้อมูลผู้ใช้" },
         { status: 404 }
       );
     }
@@ -44,12 +43,11 @@ export async function GET(request, { params }) {
     return NextResponse.json(
       {
         success: true,
-        message: `ดึงข้อมูลผู้ใช้ ID: ${id} สำเร็จ`,
+        message: `ดึงข้อมูลผู้ใช้ ID: ${userId} สำเร็จ`,
         data: rows[0],
       },
       { status: 200 }
     );
-
   } catch (error) {
     console.error("GET Error:", error);
 
@@ -57,7 +55,7 @@ export async function GET(request, { params }) {
       {
         success: false,
         message: "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์",
-        error: error.message,
+        error: error instanceof Error ? error.message : "Internal Server Error",
       },
       { status: 500 }
     );
@@ -65,7 +63,7 @@ export async function GET(request, { params }) {
 }
 
 //==================================================
-// PUT By ID
+// PUT By ID (/src/app/api/users/[id]/route.js)
 //==================================================
 export async function PUT(request, { params }) {
   try {
@@ -74,14 +72,22 @@ export async function PUT(request, { params }) {
 
     if (!Number.isInteger(userId) || userId <= 0) {
       return NextResponse.json(
-        { success: false, message: "Invalid user ID" },
+        { success: false, message: "รหัส ID ไม่ถูกต้อง" },
         { status: 400 }
       );
     }
 
-    const body = await request.json();
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { success: false, message: "กรุณาส่งข้อมูลในรูปแบบ JSON ที่ถูกต้อง" },
+        { status: 400 }
+      );
+    }
 
-    // ตรวจสอบว่ามีผู้ใช้นี้หรือไม่
+    // ตรวจสอบว่ามีผู้ใช้นี้อยู่หรือไม่
     const [rows] = await db.query(
       "SELECT id FROM tbl_users WHERE id = ? LIMIT 1",
       [userId]
@@ -89,123 +95,164 @@ export async function PUT(request, { params }) {
 
     if (rows.length === 0) {
       return NextResponse.json(
-        { success: false, message: "User not found" },
+        { success: false, message: "ไม่พบข้อมูลผู้ใช้ที่ต้องการแก้ไข" },
         { status: 404 }
       );
     }
 
-    // ฟิลด์ที่อนุญาตให้แก้ไข
-    const allowedFields = [
-      "firstname",
-      "fullname",
-      "lastname",
-      "username",
-      "status"
-    ];
+    // ตรวจสอบ username ซ้ำกับคนอื่น (ถ้ามีการส่ง username มา)
+    if (body.username !== undefined) {
+      const cleanUsername = String(body.username).trim();
+      if (!cleanUsername) {
+        return NextResponse.json(
+          { success: false, message: "username ห้ามเป็นค่าว่าง" },
+          { status: 400 }
+        );
+      }
 
-    const fields = allowedFields.filter(
-      (field) => body[field] !== undefined
-    );
+      const [duplicateUser] = await db.query(
+        "SELECT id FROM tbl_users WHERE username = ? AND id != ? LIMIT 1",
+        [cleanUsername, userId]
+      );
 
-    if (fields.length === 0) {
+      if (duplicateUser.length > 0) {
+        return NextResponse.json(
+          { success: false, message: "Username นี้ถูกใช้งานโดยผู้ใช้อื่นแล้ว" },
+          { status: 409 }
+        );
+      }
+    }
+
+    const allowedFields = ["firstname", "fullname", "lastname", "username", "status"];
+    const setClauses = [];
+    const values = [];
+
+    for (const field of allowedFields) {
+      if (body[field] !== undefined) {
+        setClauses.push(`${field} = ?`);
+        values.push(String(body[field]).trim());
+      }
+    }
+
+    // หากมีการส่ง password ใหม่มาและไม่ว่าง ให้แฮชก่อนอัปเดต
+    if (body.password !== undefined && String(body.password).trim() !== "") {
+      const hashedPassword = await bcrypt.hash(String(body.password), 10);
+      setClauses.push("password = ?");
+      values.push(hashedPassword);
+    }
+
+    if (setClauses.length === 0) {
       return NextResponse.json(
-        {
-          success: false,
-          message: "ไม่มีข้อมูลที่ต้องการแก้ไข"
-        },
+        { success: false, message: "ไม่มีข้อมูลที่ต้องการแก้ไข" },
         { status: 400 }
       );
     }
 
-    const values = fields.map((field) => body[field]);
-
-    const setClause = fields
-      .map((field) => `${field} = ?`)
-      .join(", ");
+    setClauses.push("updated_at = NOW()");
 
     await db.query(
-      `UPDATE tbl_users 
-       SET ${setClause}, updated_at = NOW()
+      `UPDATE tbl_users
+       SET ${setClauses.join(", ")}
        WHERE id = ?`,
       [...values, userId]
     );
 
-    // ดึงข้อมูลล่าสุดหลังแก้ไข
     const [updatedRows] = await db.query(
-      `SELECT id, firstname, fullname, lastname,
-              username, status, created_at, updated_at
-       FROM tbl_users
-       WHERE id = ?`,
+      `SELECT
+        id,
+        firstname,
+        fullname,
+        lastname,
+        username,
+        status,
+        created_at,
+        updated_at
+      FROM tbl_users
+      WHERE id = ?`,
       [userId]
     );
 
     return NextResponse.json(
       {
         success: true,
-        message: `แก้ไขข้อมูลผู้ใช้ ID: ${id} สำเร็จ`,
-        data: updatedRows[0]
+        message: `แก้ไขข้อมูลผู้ใช้ ID: ${userId} สำเร็จ`,
+        data: updatedRows[0],
       },
       { status: 200 }
     );
-
   } catch (error) {
     console.error("PUT Error:", error);
+
+    if (error?.code === "ER_DUP_ENTRY") {
+      return NextResponse.json(
+        { success: false, message: "ข้อมูลซ้ำในระบบ" },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json(
       {
         success: false,
         message: "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์",
-        error: error.message,
+        error: error instanceof Error ? error.message : "Internal Server Error",
       },
       { status: 500 }
     );
   }
 }
 
-//==================================================
-// DELETE By ID
-//==================================================
-export async function DELETE(request, { params }) {
+//================================================================================
+// DELETE By ID Function (/src/app/api/users/[id]/route.js)
+//================================================================================
+// Handler สำหรับรับคำขอแบบ DELETE เพื่อลบข้อมูลผู้ใช้ตาม id เช่น DELETE /api/users/5
+export async function DELETE(req, { params }) {
   try {
+    // 1. ดึงค่า id จาก URL parameter (Next.js 15+ ต้อง await params ก่อนเสมอ)
     const { id } = await params;
     const userId = Number(id);
 
+    // ตรวจสอบว่า id ที่ส่งมาใน URL เป็นจำนวนเต็มบวกที่ถูกต้องหรือไม่
     if (!Number.isInteger(userId) || userId <= 0) {
       return NextResponse.json(
-        { success: false, message: "Invalid user ID" },
+        { success: false, message: "รหัส id ใน URL ไม่ถูกต้อง" },
         { status: 400 }
       );
     }
 
-    const [result] = await db.query(
-      "DELETE FROM tbl_users WHERE id = ?",
+    // 2. ตรวจสอบว่ามีผู้ใช้งาน id นี้อยู่จริงในฐานข้อมูลหรือไม่
+    const [targetUser] = await db.query(
+      "SELECT id FROM tbl_users WHERE id = ? LIMIT 1",
       [userId]
     );
 
-    if (result.affectedRows === 0) {
+    if (targetUser.length === 0) {
       return NextResponse.json(
-        { success: false, message: "User not found" },
+        { success: false, message: "ไม่พบข้อมูลผู้ใช้ที่ต้องการลบ" },
         { status: 404 }
       );
     }
 
+    // 3. สั่งลบข้อมูลออกจากตาราง tbl_users โดยใช้ parameterized query (?)
+    await db.query("DELETE FROM tbl_users WHERE id = ?", [userId]);
+
+    // 4. ส่งผลลัพธ์กลับเมื่อลบข้อมูลสำเร็จ
     return NextResponse.json(
       {
         success: true,
-        message: `ลบข้อมูลผู้ใช้ ID: ${id} สำเร็จ`,
-        id: userId
+        status: "ok",
+        message: `ลบข้อมูลผู้ใช้ ID: ${userId} สำเร็จ`,
+        deletedId: userId,
       },
       { status: 200 }
     );
-
-  } catch (error) {
-    console.error("DELETE Error:", error);
+  } catch (err) {
+    console.error("Database delete error:", err);
 
     return NextResponse.json(
       {
         success: false,
         message: "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์",
-        error: error.message,
+        error: err instanceof Error ? err.message : "Internal Server Error",
       },
       { status: 500 }
     );
