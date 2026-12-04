@@ -1,24 +1,30 @@
 // นำเข้า NextResponse จาก next/server เพื่อใช้จัดการและส่งค่า HTTP Response กลับไปยังไคลเอนต์
 import { NextResponse } from "next/server";
-// นำเข้าโมดูลเชื่อมต่อฐานข้อมูลจาก @/lib/db
+// นำเข้าโมดูลเชื่อมต่อฐานข้อมูลจาก ../../lib/db
 import db from "../../lib/db";
+// นำเข้า bcryptjs สำหรับแฮชรหัสผ่าน (ติดตั้งด้วยคำสั่ง: npm install bcryptjs)
+import bcrypt from "bcryptjs";
 
 //================================================================================
 // GET Function (/src/app/api/users/route.js)
 //================================================================================
 /**
  * Route Handler สำหรับ HTTP Method: GET
- * ทำหน้าที่ดึงข้อมูลผู้ใช้ทั้งหมดจากตาราง tbl_users ในฐานข้อมูล
+ * ทำหน้าที่ดึงข้อมูลผู้ใช้ทั้งหมดจากตาราง tbl_users ในฐานข้อมูล (ไม่ดึง password)
  */
 export async function GET() {
   try {
-    // พิมพ์ Log ข้อความลงในฝั่งเซิร์ฟเวอร์ (Server Console) เพื่อใช้ในการ Monitor หรือ Debug
-    console.log({ success: true, message: "กำลังดึงข้อมูลผู้ใช้จากฐานข้อมูล...", status: 200 });
+    console.log({
+      success: true,
+      message: "กำลังดึงข้อมูลผู้ใช้จากฐานข้อมูล...",
+      status: 200,
+    });
 
-    // ดึงข้อมูลผู้ใช้ (แนะนำให้ระบุเฉพาะคอลัมน์ที่จำเป็น เช่น SELECT id, username, email FROM tbl_users และไม่ควร SELECT password ออกไป)
-    const [rows] = await db.query('SELECT * FROM tbl_users');
+    const [rows] = await db.query(
+      `SELECT id, firstname, fullname, lastname, username, status, created_at, updated_at
+       FROM tbl_users`
+    );
 
-    // ส่ง Response กลับไปยังฝั่ง Client ในรูปแบบ JSON พร้อมข้อมูลผู้ใช้และจำนวนทั้งหมด
     return NextResponse.json(
       {
         success: true,
@@ -29,10 +35,8 @@ export async function GET() {
       { status: 200 }
     );
   } catch (error) {
-    // ดักจับ Error ที่อาจเกิดขึ้นระหว่างการทำงานใน try block หรือ Database query error
-    console.error('Database query error:', error);
+    console.error("Database query error:", error);
 
-    // ส่ง HTTP Response แจ้งเตือนข้อผิดพลาดกลับไปยัง Client ด้วย Status 500 (Internal Server Error)
     return NextResponse.json(
       {
         success: false,
@@ -49,28 +53,153 @@ export async function GET() {
 //================================================================================
 /**
  * Route Handler สำหรับ HTTP Method: POST
- * ทำหน้าที่รองรับ Request แบบ POST สำหรับเพิ่มข้อมูลผู้ใช้ใหม่
+ * ทำหน้าที่รองรับ Request แบบ POST สำหรับเพิ่มข้อมูลผู้ใช้ใหม่ลงตาราง tbl_users
  */
 export async function POST(request) {
-  try {
-    // หมายเหตุ: คุณสามารถดึงข้อมูลจาก Request Body ได้ด้วย await request.json() 
-    // หากต้องการนำไปเขียนคำสั่ง SQL INSERT ต่อไปในอนาคต
+  let body;
 
-    console.log({ success: true, message: "เพิ่มข้อมูลผู้ใช้สำเร็จ", status: 201 });
-    
+  // แยกการ parse JSON ออกมาเพื่อดักกรณีไม่ส่ง Body หรือ JSON ผิดรูปแบบให้ได้ 400 แทน 500
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json(
+      {
+        success: false,
+        error: "กรุณาส่งข้อมูล Request Body ในรูปแบบ JSON ที่ถูกต้อง",
+      },
+      { status: 400 }
+    );
+  }
+
+  try {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "รูปแบบข้อมูลไม่ถูกต้อง (ต้องเป็น JSON object)",
+        },
+        { status: 400 }
+      );
+    }
+
+    const {
+      firstname,
+      fullname,
+      lastname,
+      username,
+      password,
+      status = "active",
+    } = body;
+
+    // ตรวจสอบความครบถ้วนของข้อมูลบังคับ
+    if (!firstname || !fullname || !lastname || !username || !password) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "กรุณากรอกข้อมูลให้ครบถ้วน (firstname, fullname, lastname, username, password)",
+        },
+        { status: 400 }
+      );
+    }
+
+    const cleanFirstname = String(firstname).trim();
+    const cleanFullname = String(fullname).trim();
+    const cleanLastname = String(lastname).trim();
+    const cleanUsername = String(username).trim();
+    const cleanStatus = String(status).trim() || "active";
+
+    if (
+      !cleanFirstname ||
+      !cleanFullname ||
+      !cleanLastname ||
+      !cleanUsername ||
+      !String(password).trim()
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "ห้ามเว้นว่างข้อมูลบังคับ",
+        },
+        { status: 400 }
+      );
+    }
+
+    // ตรวจสอบว่า username ซ้ำหรือไม่
+    const [existing] = await db.query(
+      "SELECT id FROM tbl_users WHERE username = ? LIMIT 1",
+      [cleanUsername]
+    );
+
+    if (existing.length > 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Username นี้ถูกใช้งานแล้ว",
+        },
+        { status: 409 }
+      );
+    }
+
+    // แฮชรหัสผ่านด้วย bcrypt (salt rounds = 10)
+    const hashedPassword = await bcrypt.hash(String(password), 10);
+
+    // บันทึกข้อมูลผู้ใช้ใหม่ลงตาราง tbl_users
+    const [result] = await db.query(
+      `INSERT INTO tbl_users (firstname, fullname, lastname, username, password, status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        cleanFirstname,
+        cleanFullname,
+        cleanLastname,
+        cleanUsername,
+        hashedPassword,
+        cleanStatus,
+      ]
+    );
+
+    console.log({
+      success: true,
+      message: "เพิ่มข้อมูลผู้ใช้สำเร็จ",
+      id: result.insertId,
+      status: 201,
+    });
+
     return NextResponse.json(
       {
         success: true,
+        status: "ok",
         message: "เพิ่มข้อมูลผู้ใช้สำเร็จ",
+        id: result.insertId,
+        data: {
+          id: result.insertId,
+          firstname: cleanFirstname,
+          fullname: cleanFullname,
+          lastname: cleanLastname,
+          username: cleanUsername,
+          status: cleanStatus,
+        },
       },
       { status: 201 }
     );
-  } catch (error) {
+  } catch (err) {
+    console.error("Database insert error:", err);
+
+    if (err?.code === "ER_DUP_ENTRY") {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "ข้อมูลซ้ำในระบบ",
+        },
+        { status: 409 }
+      );
+    }
+
     return NextResponse.json(
       {
         success: false,
         message: "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์",
-        error: error instanceof Error ? error.message : "Internal Server Error",
+        error: err instanceof Error ? err.message : "Internal Server Error",
       },
       { status: 500 }
     );
