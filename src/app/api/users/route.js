@@ -10,7 +10,7 @@ import bcrypt from "bcryptjs";
 //================================================================================
 /**
  * Route Handler สำหรับ HTTP Method: GET
- * ทำหน้าที่ดึงข้อมูลผู้ใช้ทั้งหมดจากตาราง tbl_users ในฐานข้อมูล (ไม่ดึง password)
+ * ทำหน้าที่ดึงข้อมูลผู้ใช้ทั้งหมดจากตาราง tbl_users ในฐานข้อมูล (รวม password)
  */
 export async function GET() {
   try {
@@ -21,7 +21,7 @@ export async function GET() {
     });
 
     const [rows] = await db.query(
-      `SELECT id, firstname, fullname, lastname, username, status, created_at, updated_at
+      `SELECT id, firstname, fullname, lastname, username, password, status, created_at, updated_at
        FROM tbl_users`
     );
 
