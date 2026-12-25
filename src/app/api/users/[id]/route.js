@@ -2,6 +2,18 @@ import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import db from "../../../lib/db";
 
+const FIELDS =
+  "id, firstname, lastname, fullname, username, status, created_at, updated_at";
+
+// ฟังก์ชันช่วยค้นหาผู้ใช้ตาม id (ใช้ซ้ำใน GET และ PUT)
+async function findUser(id) {
+  const [rows] = await db.query(
+    `SELECT ${FIELDS} FROM tbl_users WHERE id = ? LIMIT 1`,
+    [id]
+  );
+  return rows[0];
+}
+
 //==================================================
 // GET By ID (/src/app/api/users/[id]/route.js)
 //==================================================
@@ -17,23 +29,9 @@ export async function GET(request, { params }) {
       );
     }
 
-    const [rows] = await db.query(
-      `SELECT 
-        id,
-        firstname,
-        fullname,
-        lastname,
-        username,
-        status,
-        created_at,
-        updated_at
-      FROM tbl_users
-      WHERE id = ?
-      LIMIT 1`,
-      [userId]
-    );
+    const user = await findUser(userId);
 
-    if (rows.length === 0) {
+    if (!user) {
       return NextResponse.json(
         { success: false, message: "ไม่พบข้อมูลผู้ใช้" },
         { status: 404 }
@@ -44,7 +42,7 @@ export async function GET(request, { params }) {
       {
         success: true,
         message: `ดึงข้อมูลผู้ใช้ ID: ${userId} สำเร็จ`,
-        data: rows[0],
+        data: user,
       },
       { status: 200 }
     );
@@ -88,24 +86,24 @@ export async function PUT(request, { params }) {
     }
 
     // ตรวจสอบว่ามีผู้ใช้นี้อยู่หรือไม่
-    const [rows] = await db.query(
-      "SELECT id FROM tbl_users WHERE id = ? LIMIT 1",
-      [userId]
-    );
+    const old = await findUser(userId);
 
-    if (rows.length === 0) {
+    if (!old) {
       return NextResponse.json(
         { success: false, message: "ไม่พบข้อมูลผู้ใช้ที่ต้องการแก้ไข" },
         { status: 404 }
       );
     }
 
-    // ตรวจสอบ username ซ้ำกับคนอื่น (ถ้ามีการส่ง username มา)
+    // ตรวจสอบรูปแบบ username (ถ้ามีการส่งมา)
     if (body.username !== undefined) {
       const cleanUsername = String(body.username).trim();
-      if (!cleanUsername) {
+      if (!/^[a-zA-Z0-9_]{4,50}$/.test(cleanUsername)) {
         return NextResponse.json(
-          { success: false, message: "username ห้ามเป็นค่าว่าง" },
+          {
+            success: false,
+            message: "username ใช้ได้เฉพาะ a-z, 0-9 และ _ ยาว 4-50 ตัว",
+          },
           { status: 400 }
         );
       }
@@ -117,13 +115,35 @@ export async function PUT(request, { params }) {
 
       if (duplicateUser.length > 0) {
         return NextResponse.json(
-          { success: false, message: "Username นี้ถูกใช้งานโดยผู้ใช้อื่นแล้ว" },
+          { success: false, message: "username นี้มีอยู่แล้ว" },
           { status: 409 }
         );
       }
     }
 
-    const allowedFields = ["firstname", "fullname", "lastname", "username", "status"];
+    // ตรวจสอบค่า status (ถ้ามีการส่งมา)
+    if (
+      body.status !== undefined &&
+      !["active", "inactive"].includes(String(body.status).trim())
+    ) {
+      return NextResponse.json(
+        { success: false, message: "status ต้องเป็น active หรือ inactive" },
+        { status: 400 }
+      );
+    }
+
+    // ตรวจสอบความยาว password (ถ้ามีการส่งมาและไม่ว่าง)
+    if (body.password !== undefined && String(body.password).trim() !== "") {
+      if (String(body.password).length < 8) {
+        return NextResponse.json(
+          { success: false, message: "password ต้องยาวอย่างน้อย 8 ตัว" },
+          { status: 400 }
+        );
+      }
+    }
+
+    // เอา fullname ออกเพราะในตารางใหม่เป็น GENERATED column (DB คำนวณให้อัตโนมัติ)
+    const allowedFields = ["firstname", "lastname", "username", "status"];
     const setClauses = [];
     const values = [];
 
@@ -134,49 +154,39 @@ export async function PUT(request, { params }) {
       }
     }
 
-    // หากมีการส่ง password ใหม่มาและไม่ว่าง ให้แฮชก่อนอัปเดต
-    if (body.password !== undefined && String(body.password).trim() !== "") {
-      const hashedPassword = await bcrypt.hash(String(body.password), 10);
-      setClauses.push("password = ?");
-      values.push(hashedPassword);
+    // อัปเดตข้อมูลหลัก (ถ้ามีฟิลด์ส่งมา)
+    if (setClauses.length > 0) {
+      await db.query(
+        `UPDATE tbl_users
+         SET ${setClauses.join(", ")}
+         WHERE id = ?`,
+        [...values, userId]
+      );
     }
 
-    if (setClauses.length === 0) {
+    // หากมีการส่ง password ใหม่มาและไม่ว่าง ให้แฮชและอัปเดตแยก (ไม่ส่งมาก็ใช้รหัสเดิม)
+    let updatedPassword = false;
+    if (body.password !== undefined && String(body.password).trim() !== "") {
+      const hash = await bcrypt.hash(String(body.password), 10);
+      await db.query("UPDATE tbl_users SET password = ? WHERE id = ?", [
+        hash,
+        userId,
+      ]);
+      updatedPassword = true;
+    }
+
+    if (setClauses.length === 0 && !updatedPassword) {
       return NextResponse.json(
         { success: false, message: "ไม่มีข้อมูลที่ต้องการแก้ไข" },
         { status: 400 }
       );
     }
 
-    setClauses.push("updated_at = NOW()");
-
-    await db.query(
-      `UPDATE tbl_users
-       SET ${setClauses.join(", ")}
-       WHERE id = ?`,
-      [...values, userId]
-    );
-
-    const [updatedRows] = await db.query(
-      `SELECT
-        id,
-        firstname,
-        fullname,
-        lastname,
-        username,
-        status,
-        created_at,
-        updated_at
-      FROM tbl_users
-      WHERE id = ?`,
-      [userId]
-    );
-
     return NextResponse.json(
       {
         success: true,
         message: `แก้ไขข้อมูลผู้ใช้ ID: ${userId} สำเร็จ`,
-        data: updatedRows[0],
+        data: await findUser(userId),
       },
       { status: 200 }
     );
@@ -185,7 +195,7 @@ export async function PUT(request, { params }) {
 
     if (error?.code === "ER_DUP_ENTRY") {
       return NextResponse.json(
-        { success: false, message: "ข้อมูลซ้ำในระบบ" },
+        { success: false, message: "username นี้มีอยู่แล้ว" },
         { status: 409 }
       );
     }
@@ -204,14 +214,11 @@ export async function PUT(request, { params }) {
 //================================================================================
 // DELETE By ID Function (/src/app/api/users/[id]/route.js)
 //================================================================================
-// Handler สำหรับรับคำขอแบบ DELETE เพื่อลบข้อมูลผู้ใช้ตาม id เช่น DELETE /api/users/5
 export async function DELETE(req, { params }) {
   try {
-    // 1. ดึงค่า id จาก URL parameter (Next.js 15+ ต้อง await params ก่อนเสมอ)
     const { id } = await params;
     const userId = Number(id);
 
-    // ตรวจสอบว่า id ที่ส่งมาใน URL เป็นจำนวนเต็มบวกที่ถูกต้องหรือไม่
     if (!Number.isInteger(userId) || userId <= 0) {
       return NextResponse.json(
         { success: false, message: "รหัส id ใน URL ไม่ถูกต้อง" },
@@ -219,23 +226,17 @@ export async function DELETE(req, { params }) {
       );
     }
 
-    // 2. ตรวจสอบว่ามีผู้ใช้งาน id นี้อยู่จริงในฐานข้อมูลหรือไม่
-    const [targetUser] = await db.query(
-      "SELECT id FROM tbl_users WHERE id = ? LIMIT 1",
-      [userId]
-    );
+    const [result] = await db.query("DELETE FROM tbl_users WHERE id = ?", [
+      userId,
+    ]);
 
-    if (targetUser.length === 0) {
+    if (result.affectedRows === 0) {
       return NextResponse.json(
-        { success: false, message: "ไม่พบข้อมูลผู้ใช้ที่ต้องการลบ" },
+        { success: false, message: "ไม่พบผู้ใช้" },
         { status: 404 }
       );
     }
 
-    // 3. สั่งลบข้อมูลออกจากตาราง tbl_users โดยใช้ parameterized query (?)
-    await db.query("DELETE FROM tbl_users WHERE id = ?", [userId]);
-
-    // 4. ส่งผลลัพธ์กลับเมื่อลบข้อมูลสำเร็จ
     return NextResponse.json(
       {
         success: true,

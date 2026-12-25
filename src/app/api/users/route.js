@@ -5,24 +5,35 @@ import db from "../../lib/db";
 // นำเข้า bcryptjs สำหรับแฮชรหัสผ่าน (ติดตั้งด้วยคำสั่ง: npm install bcryptjs)
 import bcrypt from "bcryptjs";
 
+// ห้ามส่ง password กลับไปให้ผู้เรียก จึงเลือกเฉพาะคอลัมน์ที่ปลอดภัย
+const FIELDS =
+  "id, firstname, lastname, fullname, username, status, created_at, updated_at";
+
 //================================================================================
 // GET Function (/src/app/api/users/route.js)
 //================================================================================
 /**
  * Route Handler สำหรับ HTTP Method: GET
- * ทำหน้าที่ดึงข้อมูลผู้ใช้ทั้งหมดจากตาราง tbl_users ในฐานข้อมูล (รวม password)
+ * ทำหน้าที่ดึงข้อมูลผู้ใช้ทั้งหมด หรือค้นหาจาก ?q= (fullname / username)
  */
-export async function GET() {
+export async function GET(request) {
   try {
+    // รับค่าพารามิเตอร์ q จาก URL เช่น /api/users?q=som
+    const q = "%" + (request.nextUrl.searchParams.get("q") || "").trim() + "%";
+
     console.log({
       success: true,
       message: "กำลังดึงข้อมูลผู้ใช้จากฐานข้อมูล...",
+      search: q,
       status: 200,
     });
 
     const [rows] = await db.query(
-      `SELECT id, firstname, fullname, lastname, username, password, status, created_at, updated_at
-       FROM tbl_users`
+      `SELECT ${FIELDS}
+       FROM tbl_users
+       WHERE fullname LIKE ? OR username LIKE ?
+       ORDER BY id`,
+      [q, q]
     );
 
     return NextResponse.json(
@@ -84,42 +95,68 @@ export async function POST(request) {
 
     const {
       firstname,
-      fullname,
       lastname,
       username,
       password,
       status = "active",
     } = body;
 
-    // ตรวจสอบความครบถ้วนของข้อมูลบังคับ
-    if (!firstname || !fullname || !lastname || !username || !password) {
+    // ตรวจสอบความครบถ้วนของข้อมูลบังคับ (ไม่ต้องรับ fullname เพราะ DB สร้างให้อัตโนมัติ)
+    if (!firstname || !lastname || !username || !password) {
       return NextResponse.json(
         {
           success: false,
           error:
-            "กรุณากรอกข้อมูลให้ครบถ้วน (firstname, fullname, lastname, username, password)",
+            "กรุณากรอกข้อมูลให้ครบถ้วน (firstname, lastname, username, password)",
         },
         { status: 400 }
       );
     }
 
     const cleanFirstname = String(firstname).trim();
-    const cleanFullname = String(fullname).trim();
     const cleanLastname = String(lastname).trim();
     const cleanUsername = String(username).trim();
+    const cleanPassword = String(password);
     const cleanStatus = String(status).trim() || "active";
 
-    if (
-      !cleanFirstname ||
-      !cleanFullname ||
-      !cleanLastname ||
-      !cleanUsername ||
-      !String(password).trim()
-    ) {
+    if (!cleanFirstname || !cleanLastname || !cleanUsername) {
       return NextResponse.json(
         {
           success: false,
           error: "ห้ามเว้นว่างข้อมูลบังคับ",
+        },
+        { status: 400 }
+      );
+    }
+
+    // ตรวจสอบรูปแบบ username ตามเงื่อนไขใบงาน
+    if (!/^[a-zA-Z0-9_]{4,50}$/.test(cleanUsername)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "username ใช้ได้เฉพาะ a-z, 0-9 และ _ ยาว 4-50 ตัว",
+        },
+        { status: 400 }
+      );
+    }
+
+    // ตรวจสอบความยาว password ตามเงื่อนไขใบงาน
+    if (cleanPassword.length < 8) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "password ต้องยาวอย่างน้อย 8 ตัว",
+        },
+        { status: 400 }
+      );
+    }
+
+    // ตรวจสอบค่า status
+    if (!["active", "inactive"].includes(cleanStatus)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "status ต้องเป็น active หรือ inactive",
         },
         { status: 400 }
       );
@@ -142,20 +179,19 @@ export async function POST(request) {
     }
 
     // แฮชรหัสผ่านด้วย bcrypt (salt rounds = 10)
-    const hashedPassword = await bcrypt.hash(String(password), 10);
+    const hash = await bcrypt.hash(cleanPassword, 10);
 
-    // บันทึกข้อมูลผู้ใช้ใหม่ลงตาราง tbl_users
+    // บันทึกข้อมูลผู้ใช้ใหม่ลงตาราง tbl_users (ไม่ใส่ fullname เพราะเป็น GENERATED column)
     const [result] = await db.query(
-      `INSERT INTO tbl_users (firstname, fullname, lastname, username, password, status)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [
-        cleanFirstname,
-        cleanFullname,
-        cleanLastname,
-        cleanUsername,
-        hashedPassword,
-        cleanStatus,
-      ]
+      `INSERT INTO tbl_users (firstname, lastname, username, password, status)
+       VALUES (?, ?, ?, ?, ?)`,
+      [cleanFirstname, cleanLastname, cleanUsername, hash, cleanStatus]
+    );
+
+    // ดึงข้อมูลแถวที่เพิ่งบันทึกกลับมา (จะได้ fullname, created_at, updated_at โดยไม่มี password)
+    const [rows] = await db.query(
+      `SELECT ${FIELDS} FROM tbl_users WHERE id = ?`,
+      [result.insertId]
     );
 
     console.log({
@@ -171,14 +207,7 @@ export async function POST(request) {
         status: "ok",
         message: "เพิ่มข้อมูลผู้ใช้สำเร็จ",
         id: result.insertId,
-        data: {
-          id: result.insertId,
-          firstname: cleanFirstname,
-          fullname: cleanFullname,
-          lastname: cleanLastname,
-          username: cleanUsername,
-          status: cleanStatus,
-        },
+        data: rows[0],
       },
       { status: 201 }
     );
@@ -189,7 +218,7 @@ export async function POST(request) {
       return NextResponse.json(
         {
           success: false,
-          error: "ข้อมูลซ้ำในระบบ",
+          error: "Username นี้มีอยู่แล้วในระบบ",
         },
         { status: 409 }
       );
